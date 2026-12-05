@@ -30,7 +30,7 @@ class OnlineNeuralTtsEngine(
 ) : TtsEngine {
 
     companion object {
-        const val DEFAULT_SHARED_URL = "https://remix-707261294652.europe-west2.run.app"
+        const val DEFAULT_SHARED_URL = "https://remix-studio-1913.ai.studio"
         const val DEFAULT_DEV_URL = "https://ais-dev-va4wt5eh5vcdj6yj2u3raj-694710638755.us-east1.run.app"
 
         val VOICES = listOf(

@@ -30,8 +30,8 @@ class OnlineNeuralTtsEngine(
 ) : TtsEngine {
 
     companion object {
-        const val DEFAULT_SHARED_URL = "https://ais-pre-va4wt5eh5vcdj6yj2u3raj-694710638755.us-east1.run.app"
-        const val DEFAULT_DEV_URL = "https://ais-dev-va4wt5eh5vcdj6yj2u3raj-694710638755.us-east1.run.app"
+        const val DEFAULT_SHARED_URL = "https://remix-studio-1913.ai.studio"
+        const val DEFAULT_DEV_URL = "https://remix-707261294652.europe-west2.run.app"
 
         val VOICES = listOf(
             OnlineVoicePreset("Kore", "کوره (Kore)", "صدای لطیف، شمرده، گرم و آرامش‌بخش زنانه"),
@@ -66,8 +66,19 @@ class OnlineNeuralTtsEngine(
         )
     }
 
+    fun normalizedServerUrl(): String {
+        var u = serverBaseUrl.trim().trimEnd('/')
+        if (u.isEmpty()) return ""
+        if (!u.startsWith("http://", ignoreCase = true) && !u.startsWith("https://", ignoreCase = true)) {
+            u = "https://$u"
+        } else if (u.startsWith("http://", ignoreCase = true) && u.contains(".run.app", ignoreCase = true)) {
+            u = "https://" + u.removePrefix("http://")
+        }
+        return u.trimEnd('/')
+    }
+
     override fun initialize(modelDir: File): EngineInitResult {
-        val base = serverBaseUrl.trim().trimEnd('/')
+        val base = normalizedServerUrl()
         if (base.isEmpty()) {
             serverReady = false
             return EngineInitResult(
@@ -157,7 +168,7 @@ class OnlineNeuralTtsEngine(
         outputWav: File,
         onStatus: ((String) -> Unit)?
     ): SynthesisResult {
-        val base = serverBaseUrl.trim().trimEnd('/')
+        val base = normalizedServerUrl()
         require(base.isNotEmpty()) { "لطفاً آدرس سرور آنلاین را وارد کنید." }
 
         val (nativeBefore, _) = getMemorySnapshotMb()

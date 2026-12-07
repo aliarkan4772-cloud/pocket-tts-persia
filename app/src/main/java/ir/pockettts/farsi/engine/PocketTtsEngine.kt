@@ -63,7 +63,7 @@ class PocketTtsEngine : TtsEngine {
     override val engineId: String = "pocket_tts_v2_fa"
     override val engineName: String = "Pocket-TTS v2 فارسی (موتور اختصاصی ONNX)"
 
-    private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
+    private val env: OrtEnvironment by lazy { OrtEnvironment.getEnvironment() }
     private var g2p: OnnxG2P? = null
     private var tokenizer: VocabTokenizer? = null
     private var flowSession: OrtSession? = null
@@ -164,11 +164,11 @@ class PocketTtsEngine : TtsEngine {
                 modelDir = modelDir.absolutePath,
                 fileChecks = checks
             )
-        } catch (e: Exception) {
-            Log.e(TAG, "خطا در راه‌اندازی موتور Pocket-TTS v2", e)
+        } catch (t: Throwable) {
+            Log.e(TAG, "خطا در راه‌اندازی موتور Pocket-TTS v2", t)
             EngineInitResult(
                 ready = false,
-                message = "خطا در بارگذاری مدل‌ها: ${e.message}",
+                message = "خطا در بارگذاری مدل‌ها: ${t.message ?: t.javaClass.simpleName}",
                 modelDir = modelDir.absolutePath,
                 fileChecks = checks
             )

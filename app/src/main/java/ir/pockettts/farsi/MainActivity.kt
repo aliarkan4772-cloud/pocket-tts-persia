@@ -8,14 +8,23 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
+import android.util.Base64
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
+import android.webkit.JavascriptInterface
+import android.webkit.URLUtil
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -26,6 +35,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -35,6 +45,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.app.ActivityCompat
 import ir.pockettts.farsi.engine.*
+import ir.pockettts.farsi.studio.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -49,7 +60,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        requestStoragePermissionsIfNeeded()
 
         setContent {
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
@@ -70,7 +80,8 @@ class MainActivity : ComponentActivity() {
                             onlineEngine = onlineEngine,
                             secondaryEngine = kokoroSecondaryEngine,
                             cacheDir = cacheDir,
-                            onPlayWav = { wavFile -> playWavFile(wavFile) }
+                            onPlayWav = { wavFile -> playWavFile(wavFile) },
+                            onRequestStoragePermission = { requestStoragePermissionsSafely() }
                         )
                     }
                 }
@@ -86,43 +97,73 @@ class MainActivity : ComponentActivity() {
                 prepare()
                 start()
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
+        } catch (t: Throwable) {
+            t.printStackTrace()
         }
     }
 
-    private fun requestStoragePermissionsIfNeeded() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            if (!Environment.isExternalStorageManager()) {
-                try {
-                    val intent = Intent(
-                        Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                        Uri.parse("package:$packageName")
-                    )
-                    startActivity(intent)
-                } catch (_: Exception) {
-                    val intent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
-                    startActivity(intent)
+    private fun requestStoragePermissionsSafely() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                if (!Environment.isExternalStorageManager()) {
+                    try {
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                            Uri.parse("package:$packageName")
+                        )
+                        startActivity(intent)
+                    } catch (_: Throwable) {
+                        try {
+                            val intent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+                            startActivity(intent)
+                        } catch (_: Throwable) {
+                        }
+                    }
                 }
+            } else {
+                ActivityCompat.requestPermissions(
+                    this,
+                    arrayOf(
+                        Manifest.permission.READ_EXTERNAL_STORAGE,
+                        Manifest.permission.WRITE_EXTERNAL_STORAGE
+                    ),
+                    1001
+                )
             }
-        } else {
-            ActivityCompat.requestPermissions(
-                this,
-                arrayOf(
-                    Manifest.permission.READ_EXTERNAL_STORAGE,
-                    Manifest.permission.WRITE_EXTERNAL_STORAGE
-                ),
-                1001
-            )
+        } catch (_: Throwable) {
         }
     }
 
     override fun onDestroy() {
-        mediaPlayer?.release()
-        pocketEngine.release()
-        onlineEngine.release()
-        kokoroSecondaryEngine.release()
+        try { mediaPlayer?.release() } catch (_: Throwable) {}
+        try { pocketEngine.release() } catch (_: Throwable) {}
+        try { onlineEngine.release() } catch (_: Throwable) {}
+        try { kokoroSecondaryEngine.release() } catch (_: Throwable) {}
         super.onDestroy()
+    }
+}
+
+class WebBlobBridge(private val context: android.content.Context) {
+    @JavascriptInterface
+    fun saveBase64DataUrl(dataUrl: String, fileName: String) {
+        try {
+            val cleanB64 = dataUrl.substringAfter("base64,", "")
+            if (cleanB64.isEmpty()) return
+            val bytes = Base64.decode(cleanB64, Base64.DEFAULT)
+            val cleanName = fileName.ifBlank { "avavazeh_export.wav" }
+            val tmp = File(context.cacheDir, cleanName)
+            tmp.writeBytes(bytes)
+            val mime = if (cleanName.endsWith(".mp3", ignoreCase = true)) "audio/mpeg" else "audio/wav"
+            val loc = WavStitcher.saveToPublicDownloads(context, tmp, cleanName, mime)
+            try { tmp.delete() } catch (_: Throwable) {}
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(context, "ذخیره شد در $loc", Toast.LENGTH_LONG).show()
+            }
+        } catch (t: Throwable) {
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(context, "خطا در ذخیره فایل: ${t.message}", Toast.LENGTH_LONG).show()
+            }
+        }
     }
 }
 
@@ -132,60 +173,150 @@ fun MainScreenHost(
     onlineEngine: OnlineNeuralTtsEngine,
     secondaryEngine: TtsEngine,
     cacheDir: File,
-    onPlayWav: (File) -> Unit
+    onPlayWav: (File) -> Unit,
+    onRequestStoragePermission: () -> Unit
 ) {
-    var topMode by remember { mutableStateOf("native") } // "native" or "webview"
+    val context = LocalContext.current
+    var topMode by remember { mutableStateOf("studio") } // "studio" | "player" | "webview" | "about" | "native"
+    var selectedEngineKey by remember { mutableStateOf("online") }
+
+    val persisted = remember { StudioPersistence.loadStudio(context) }
+    var playerBookId by remember { mutableStateOf(persisted?.bookId ?: "") }
+    var playerBookTitle by remember { mutableStateOf(persisted?.bookTitle ?: "کتاب صوتی فارسی") }
+    var playerAuthor by remember { mutableStateOf(persisted?.author ?: "راوی هوشمند") }
+    var playerTracks by remember {
+        mutableStateOf(
+            buildList {
+                persisted?.let { st ->
+                    val fp = st.fullBookWavPath
+                    if (fp != null && File(fp).exists()) {
+                        add(
+                            PlayerTrackItem(
+                                id = "full_${st.bookTitle}",
+                                title = "🎧 کل کتاب یکجا: ${st.bookTitle}",
+                                subtitle = "${st.author} • فایل کامل کتاب",
+                                filePathOrUri = fp
+                            )
+                        )
+                    }
+                    st.chapters.forEachIndexed { idx, ch ->
+                        val p = ch.wavPath
+                        if (p != null && File(p).exists()) {
+                            add(
+                                PlayerTrackItem(
+                                    id = "ch_${ch.id}",
+                                    title = "${idx + 1}. ${ch.title}",
+                                    subtitle = "${st.bookTitle} • ${formatSecondsMmSs(ch.durationSec)}",
+                                    filePathOrUri = p,
+                                    durationMs = (ch.durationSec * 1000.0).toLong()
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        )
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(Color(0xFF121212))
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Button(
-                onClick = { topMode = "native" },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (topMode == "native") Color(0xFFF59E0B) else Color(0xFF262626),
-                    contentColor = if (topMode == "native") Color.Black else Color.White
-                ),
-                modifier = Modifier.weight(1f)
-            ) {
-                Text("موتورهای اپ (آفلاین + آنلاین)", fontSize = 12.sp)
-            }
-            Button(
-                onClick = { topMode = "webview" },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (topMode == "webview") Color(0xFF10B981) else Color(0xFF262626),
-                    contentColor = if (topMode == "webview") Color.Black else Color.White
-                ),
-                modifier = Modifier.weight(1f)
-            ) {
-                Text("استودیو آنلاین ۵ صدا (وب)", fontSize = 12.sp)
+            listOf(
+                Triple("studio", "📚 کتابخانه", Color(0xFF10B981)),
+                Triple("player", "🎧 پلی‌یر", Color(0xFF38BDF8)),
+                Triple("webview", "🌐 استودیو وب", Color(0xFFA78BFA)),
+                Triple("about", "ℹ️ درباره", Color(0xFFF59E0B))
+            ).forEach { (key, label, activeColor) ->
+                val selected = topMode == key
+                Button(
+                    onClick = { topMode = key },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (selected) activeColor else Color(0xFF262626),
+                        contentColor = if (selected) Color.Black else Color.White
+                    )
+                ) {
+                    Text(label, fontSize = 12.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal)
+                }
             }
         }
 
-        if (topMode == "webview") {
-            OnlineStudioWebViewScreen()
-        } else {
-            Stage1TestScreen(
-                pocketEngine = pocketEngine,
-                onlineEngine = onlineEngine,
-                secondaryEngine = secondaryEngine,
-                cacheDir = cacheDir,
-                onPlayWav = onPlayWav
-            )
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            when (topMode) {
+                "webview" -> OnlineStudioWebViewScreen(onlineEngine = onlineEngine)
+                "player" -> AudiobookPlayerScreen(
+                    bookId = playerBookId,
+                    bookTitle = playerBookTitle,
+                    author = playerAuthor,
+                    studioTracks = playerTracks
+                )
+                "about" -> AboutDeveloperScreen(
+                    pocketEngine = pocketEngine,
+                    onlineEngine = onlineEngine,
+                    secondaryEngine = secondaryEngine,
+                    selectedEngineKey = selectedEngineKey,
+                    onEngineKeyChange = { selectedEngineKey = it },
+                    cacheDir = cacheDir,
+                    onPlayWav = onPlayWav,
+                    onRequestStoragePermission = onRequestStoragePermission
+                )
+                "native" -> Stage1TestScreen(
+                    pocketEngine = pocketEngine,
+                    onlineEngine = onlineEngine,
+                    secondaryEngine = secondaryEngine,
+                    selectedEngineKey = selectedEngineKey,
+                    onEngineKeyChange = { selectedEngineKey = it },
+                    cacheDir = cacheDir,
+                    onPlayWav = onPlayWav,
+                    onRequestStoragePermission = onRequestStoragePermission
+                )
+                else -> BookStudioScreen(
+                    pocketEngine = pocketEngine,
+                    onlineEngine = onlineEngine,
+                    secondaryEngine = secondaryEngine,
+                    selectedEngineKey = selectedEngineKey,
+                    onEngineKeyChange = { selectedEngineKey = it },
+                    onRequestStoragePermission = onRequestStoragePermission,
+                    onSendTracksToPlayer = { bTitle, bAuthor, tracks ->
+                        playerBookId = StudioPersistence.loadStudio(context)?.bookId ?: playerBookId
+                        playerBookTitle = bTitle
+                        playerAuthor = bAuthor
+                        playerTracks = tracks
+                        topMode = "player"
+                    }
+                )
+            }
         }
     }
 }
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-fun OnlineStudioWebViewScreen() {
-    val context = androidx.compose.ui.platform.LocalContext.current
-    var webUrl by remember { mutableStateOf(OnlineNeuralTtsEngine.DEFAULT_DEV_URL) }
+fun OnlineStudioWebViewScreen(onlineEngine: OnlineNeuralTtsEngine) {
+    val context = LocalContext.current
+    val initialUrl = onlineEngine.normalizedServerUrl().ifEmpty { OnlineNeuralTtsEngine.DEFAULT_SHARED_URL }
+    var webUrl by remember { mutableStateOf(initialUrl) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var webViewError by remember { mutableStateOf<String?>(null) }
+
+    var pendingFileCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
+    val webFileChooserLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val uris = try {
+            WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+        } catch (_: Throwable) {
+            null
+        }
+        pendingFileCallback?.onReceiveValue(uris)
+        pendingFileCallback = null
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         Column(
@@ -199,10 +330,35 @@ fun OnlineStudioWebViewScreen() {
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                OutlinedTextField(
+                    value = webUrl,
+                    onValueChange = { webUrl = it },
+                    label = { Text("آدرس استودیو وب", fontSize = 10.sp) },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
                 Button(
                     onClick = {
-                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(webUrl))
-                        context.startActivity(intent)
+                        val target = webUrl.trim().let {
+                            if (it.startsWith("http://") || it.startsWith("https://")) it else "https://$it"
+                        }
+                        webUrl = target
+                        try { webViewRef?.loadUrl(target) } catch (_: Throwable) {}
+                    }
+                ) {
+                    Text("بارگذاری", fontSize = 11.sp)
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Button(
+                    onClick = {
+                        try {
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(webUrl))
+                            context.startActivity(intent)
+                        } catch (_: Throwable) {}
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = Color(0xFF10B981),
@@ -210,49 +366,100 @@ fun OnlineStudioWebViewScreen() {
                     ),
                     modifier = Modifier.weight(1f)
                 ) {
-                    Text("باز کردن در کروم گوشی (نصب اپ + ۵ صدا)", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Text("باز کردن در کروم گوشی", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 }
                 OutlinedButton(
                     onClick = {
-                        webUrl = if (webUrl == OnlineNeuralTtsEngine.DEFAULT_DEV_URL)
-                            OnlineNeuralTtsEngine.DEFAULT_SHARED_URL
-                        else
+                        webUrl = if (webUrl == OnlineNeuralTtsEngine.DEFAULT_SHARED_URL)
                             OnlineNeuralTtsEngine.DEFAULT_DEV_URL
-                        webViewRef?.loadUrl(webUrl)
+                        else
+                            OnlineNeuralTtsEngine.DEFAULT_SHARED_URL
+                        try { webViewRef?.loadUrl(webUrl) } catch (_: Throwable) {}
                     }
                 ) {
                     Text("تغییر سرور", fontSize = 11.sp)
                 }
-            }
-            Text(
-                text = "اگر صفحه ورود گوگل خطا داد، دکمه سبز بالا را بزنید تا مستقیم در مرورگر کروم گوشی باز و نصب شود.",
-                fontSize = 10.sp,
-                color = Color(0xFFFBBF24)
-            )
-        }
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                WebView(ctx).apply {
-                    webViewRef = this
-                    CookieManager.getInstance().setAcceptCookie(true)
-                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    settings.mediaPlaybackRequiresUserGesture = false
-                    settings.userAgentString = settings.userAgentString.replace("; wv", "")
-                    setDownloadListener(DownloadListener { url, _, _, _, _ ->
-                        try {
-                            val i = Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                            ctx.startActivity(i)
-                        } catch (_: Exception) {}
-                    })
-                    webViewClient = WebViewClient()
-                    webChromeClient = WebChromeClient()
-                    loadUrl(webUrl)
+                OutlinedButton(
+                    onClick = {
+                        try { webViewRef?.reload() } catch (_: Throwable) {}
+                    }
+                ) {
+                    Text("رفرش", fontSize = 11.sp)
                 }
             }
-        )
+        }
+        if (webViewError != null) {
+            Text(
+                text = "خطا در بارگذاری WebView: $webViewError — لطفاً دکمه کروم را بزنید.",
+                color = Color(0xFFF87171),
+                fontSize = 12.sp,
+                modifier = Modifier.padding(16.dp)
+            )
+        } else {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    try {
+                        WebView(ctx).apply {
+                            webViewRef = this
+                            try {
+                                CookieManager.getInstance().setAcceptCookie(true)
+                                CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                            } catch (_: Throwable) {}
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            settings.allowFileAccess = true
+                            settings.mediaPlaybackRequiresUserGesture = false
+                            settings.userAgentString = settings.userAgentString.replace("; wv", "")
+                            addJavascriptInterface(WebBlobBridge(ctx), "AndroidBlobSaver")
+                            setDownloadListener(DownloadListener { url, _, contentDisposition, mimeType, _ ->
+                                val fallbackName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                                if (url.startsWith("blob:") || url.startsWith("data:")) {
+                                    val safeUrl = url.replace("'", "")
+                                    val safeName = fallbackName.replace("'", "")
+                                    evaluateJavascript(
+                                        "(async()=>{try{const r=await fetch('$safeUrl');const b=await r.blob();const fr=new FileReader();fr.onloadend=()=>{AndroidBlobSaver.saveBase64DataUrl(fr.result,'$safeName')};fr.readAsDataURL(b);}catch(e){}})()",
+                                        null
+                                    )
+                                } else {
+                                    try {
+                                        val i = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                                        ctx.startActivity(i)
+                                    } catch (_: Throwable) {}
+                                }
+                            })
+                            webViewClient = WebViewClient()
+                            webChromeClient = object : WebChromeClient() {
+                                override fun onShowFileChooser(
+                                    webView: WebView?,
+                                    filePathCallback: ValueCallback<Array<Uri>>?,
+                                    fileChooserParams: FileChooserParams?
+                                ): Boolean {
+                                    pendingFileCallback?.onReceiveValue(null)
+                                    pendingFileCallback = filePathCallback
+                                    return try {
+                                        val intent = fileChooserParams?.createIntent()
+                                            ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                                                addCategory(Intent.CATEGORY_OPENABLE)
+                                                type = "*/*"
+                                            }
+                                        webFileChooserLauncher.launch(intent)
+                                        true
+                                    } catch (_: Throwable) {
+                                        pendingFileCallback = null
+                                        false
+                                    }
+                                }
+                            }
+                            loadUrl(webUrl)
+                        }
+                    } catch (t: Throwable) {
+                        webViewError = t.message ?: "WebView در این گوشی در دسترس نیست"
+                        android.view.View(ctx)
+                    }
+                }
+            )
+        }
     }
 }
 
@@ -261,12 +468,14 @@ fun Stage1TestScreen(
     pocketEngine: TtsEngine,
     onlineEngine: OnlineNeuralTtsEngine,
     secondaryEngine: TtsEngine,
+    selectedEngineKey: String,
+    onEngineKeyChange: (String) -> Unit,
     cacheDir: File,
-    onPlayWav: (File) -> Unit
+    onPlayWav: (File) -> Unit,
+    onRequestStoragePermission: () -> Unit
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    // پیش‌فرض: ۵ صدای احساسی آنلاین (Kore, Puck, Fenrir, Charon, Zephyr)
-    var selectedEngineKey by remember { mutableStateOf("online") } // "online" | "pocket" | "kokoro"
     val activeEngine: TtsEngine = when (selectedEngineKey) {
         "online" -> onlineEngine
         "kokoro" -> secondaryEngine
@@ -274,9 +483,7 @@ fun Stage1TestScreen(
     }
 
     var modelDirPath by remember {
-        mutableStateOf(
-            File(Environment.getExternalStorageDirectory(), "PocketTTS/model").absolutePath
-        )
+        mutableStateOf(ModelSettings.getModelDir(context).absolutePath)
     }
     var serverUrl by remember { mutableStateOf(onlineEngine.serverBaseUrl) }
     var onlineVoice by remember { mutableStateOf(onlineEngine.selectedVoice) }
@@ -285,12 +492,27 @@ fun Stage1TestScreen(
     var onlineMultiSpeaker by remember { mutableStateOf(onlineEngine.multiSpeaker) }
 
     var initResult by remember { mutableStateOf<EngineInitResult?>(null) }
+    // توجه: statusMessage باید قبل از modelDirPicker تعریف شود، چون کال‌بک انتخاب پوشه از آن استفاده می‌کند.
+    var statusMessage by remember { mutableStateOf("آماده بارگذاری موتور انتخاب‌شده") }
+    val modelDirPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val picked = ModelSettings.treeUriToFile(uri)
+        if (picked != null) {
+            modelDirPath = picked.absolutePath
+            ModelSettings.setModelDir(context, picked)
+            initResult = null
+            statusMessage = "پوشه مدل تنظیم شد: ${picked.absolutePath}"
+        } else {
+            statusMessage = "این پوشه به مسیر فایل تبدیل نشد. مسیر را دستی وارد کنید."
+        }
+    }
     var g2pResults by remember { mutableStateOf<List<G2pTestCaseResult>>(emptyList()) }
     var inputSentence by remember {
         mutableStateOf("کابل شارژر را به گوشی وصل کردم و منتظر ماندم تا صفحه روشن شود.")
     }
     var livePhonemes by remember { mutableStateOf("") }
-    var statusMessage by remember { mutableStateOf("آماده بارگذاری موتور انتخاب‌شده") }
     var isBusy by remember { mutableStateOf(false) }
     var lastSynthesis by remember { mutableStateOf<SynthesisResult?>(null) }
 
@@ -320,7 +542,7 @@ fun Stage1TestScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Button(
-                        onClick = { selectedEngineKey = "pocket" },
+                        onClick = { onEngineKeyChange("pocket") },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = if (selectedEngineKey == "pocket") Color(0xFFF59E0B) else Color(0xFF262626),
                             contentColor = if (selectedEngineKey == "pocket") Color.Black else Color.White
@@ -329,7 +551,7 @@ fun Stage1TestScreen(
                         Text("Pocket-TTS v2 (آفلاین - پیش‌فرض)", fontSize = 12.sp)
                     }
                     Button(
-                        onClick = { selectedEngineKey = "online" },
+                        onClick = { onEngineKeyChange("online") },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = if (selectedEngineKey == "online") Color(0xFF10B981) else Color(0xFF262626),
                             contentColor = if (selectedEngineKey == "online") Color.Black else Color.White
@@ -337,7 +559,7 @@ fun Stage1TestScreen(
                     ) {
                         Text("۵ صدای آنلاین (Kore, Puck...)", fontSize = 12.sp)
                     }
-                    OutlinedButton(onClick = { selectedEngineKey = "kokoro" }) {
+                    OutlinedButton(onClick = { onEngineKeyChange("kokoro") }) {
                         Text("Kokoro (دوم)", fontSize = 12.sp)
                     }
                 }
@@ -428,7 +650,7 @@ fun Stage1TestScreen(
                                 isBusy = true
                                 statusMessage = "در حال بررسی اتصال به سرور آنلاین..."
                                 val res = withContext(Dispatchers.IO) {
-                                    onlineEngine.initialize(File(modelDirPath))
+                                    EnginePreparer.ensureReady(onlineEngine, "online", File(modelDirPath), force = true)
                                 }
                                 initResult = res
                                 statusMessage = res.message
@@ -442,10 +664,33 @@ fun Stage1TestScreen(
                 } else {
                     OutlinedTextField(
                         value = modelDirPath,
-                        onValueChange = { modelDirPath = it },
-                        label = { Text("مسیر پوشه مدل‌ها روی حافظه گوشی (بدون قرارگیری در assets)") },
+                        onValueChange = {
+                            modelDirPath = it
+                            ModelSettings.setModelDir(context, File(it))
+                        },
+                        label = { Text("مسیر پوشه مدل‌ها روی حافظه گوشی (مشترک با استودیو)") },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true
+                    )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { modelDirPicker.launch(null) },
+                            modifier = Modifier.weight(1f)
+                        ) { Text("📁 انتخاب پوشه از گوشی", fontSize = 11.sp) }
+                        OutlinedButton(
+                            onClick = { onRequestStoragePermission() },
+                            modifier = Modifier.weight(1f)
+                        ) { Text("🔑 مجوز دسترسی", fontSize = 11.sp) }
+                    }
+
+                    Text(
+                        text = if (ModelSettings.hasAllFilesAccess())
+                            "مجوز دسترسی به فایل‌ها: داده شده ✅"
+                        else
+                            "مجوز دسترسی به فایل‌ها: داده نشده ⚠️",
+                        fontSize = 11.sp,
+                        color = if (ModelSettings.hasAllFilesAccess()) Color(0xFF34D399) else Color(0xFFFBBF24)
                     )
 
                     Button(
@@ -454,17 +699,29 @@ fun Stage1TestScreen(
                             scope.launch {
                                 isBusy = true
                                 statusMessage = "در حال بررسی و بارگذاری مدل‌ها..."
-                                val res = withContext(Dispatchers.IO) {
-                                    activeEngine.initialize(File(modelDirPath))
+                                try {
+                                    val res = withContext(Dispatchers.IO) {
+                                        EnginePreparer.ensureReady(activeEngine, selectedEngineKey, File(modelDirPath), force = true)
+                                    }
+                                    initResult = res
+                                    statusMessage = res.message
+                                } catch (t: Throwable) {
+                                    statusMessage = "خطا در بارگذاری: ${t.message ?: t.javaClass.simpleName}"
+                                } finally {
+                                    isBusy = false
                                 }
-                                initResult = res
-                                statusMessage = res.message
-                                isBusy = false
                             }
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text("۱. بارگذاری مدل‌ها از حافظه گوشی (ایجاد یک‌باره Sessionها)")
+                    }
+
+                    OutlinedButton(
+                        onClick = { onRequestStoragePermission() },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("اعطای دسترسی فایل‌ها برای مدل آفلاین", fontSize = 12.sp)
                     }
                 }
 
@@ -506,15 +763,26 @@ fun Stage1TestScreen(
                         onClick = {
                             scope.launch {
                                 isBusy = true
-                                if (!activeEngine.isReady()) {
-                                    initResult = withContext(Dispatchers.IO) {
-                                        activeEngine.initialize(File(modelDirPath))
+                                try {
+                                    if (!activeEngine.isReady()) {
+                                        val res = withContext(Dispatchers.IO) {
+                                            activeEngine.initialize(File(modelDirPath))
+                                        }
+                                        initResult = res
+                                        statusMessage = res.message
                                     }
+                                    if (activeEngine.isReady()) {
+                                        g2pResults = withContext(Dispatchers.IO) {
+                                            activeEngine.runG2pAcceptanceSuite()
+                                        }
+                                    } else {
+                                        statusMessage = "مدل‌های G2P در مسیر $modelDirPath یافت نشدند."
+                                    }
+                                } catch (t: Throwable) {
+                                    statusMessage = "خطا در تست G2P: ${t.message ?: t.javaClass.simpleName}"
+                                } finally {
+                                    isBusy = false
                                 }
-                                g2pResults = withContext(Dispatchers.IO) {
-                                    activeEngine.runG2pAcceptanceSuite()
-                                }
-                                isBusy = false
                             }
                         },
                         colors = ButtonDefaults.buttonColors(
@@ -602,15 +870,26 @@ fun Stage1TestScreen(
                             onClick = {
                                 scope.launch {
                                     isBusy = true
-                                    if (!activeEngine.isReady()) {
-                                        initResult = withContext(Dispatchers.IO) {
-                                            activeEngine.initialize(File(modelDirPath))
+                                    try {
+                                        if (!activeEngine.isReady()) {
+                                            val res = withContext(Dispatchers.IO) {
+                                                activeEngine.initialize(File(modelDirPath))
+                                            }
+                                            initResult = res
+                                            statusMessage = res.message
                                         }
+                                        if (activeEngine.isReady()) {
+                                            livePhonemes = withContext(Dispatchers.IO) {
+                                                activeEngine.phonemise(inputSentence, keepEzafe = true)
+                                            }
+                                        } else {
+                                            statusMessage = "مدل‌های G2P در مسیر $modelDirPath یافت نشدند."
+                                        }
+                                    } catch (t: Throwable) {
+                                        statusMessage = "خطا در استخراج فونم: ${t.message ?: t.javaClass.simpleName}"
+                                    } finally {
+                                        isBusy = false
                                     }
-                                    livePhonemes = withContext(Dispatchers.IO) {
-                                        activeEngine.phonemise(inputSentence, keepEzafe = true)
-                                    }
-                                    isBusy = false
                                 }
                             },
                             modifier = Modifier.weight(1f)
@@ -626,22 +905,29 @@ fun Stage1TestScreen(
                                 isBusy = true
                                 try {
                                     if (selectedEngineKey != "online" && !activeEngine.isReady()) {
-                                        initResult = withContext(Dispatchers.IO) {
+                                        val res = withContext(Dispatchers.IO) {
                                             activeEngine.initialize(File(modelDirPath))
+                                        }
+                                        initResult = res
+                                        if (!res.ready) {
+                                            statusMessage = res.message
+                                            return@launch
                                         }
                                     }
                                     val outWav = File(cacheDir, "stage1_output.wav")
                                     val res = withContext(Dispatchers.IO) {
                                         activeEngine.synthesizeToWav(inputSentence, outWav) { progress ->
-                                            statusMessage = progress
+                                            scope.launch(Dispatchers.Main) {
+                                                statusMessage = progress
+                                            }
                                         }
                                     }
                                     livePhonemes = res.phonemesWithEzafe
                                     lastSynthesis = res
                                     statusMessage = "ساخت صدا کامل شد. در حال پخش..."
                                     onPlayWav(res.wavFile)
-                                } catch (e: Exception) {
-                                    statusMessage = "خطا: ${e.message}"
+                                } catch (t: Throwable) {
+                                    statusMessage = "خطا: ${t.message ?: t.javaClass.simpleName}"
                                 } finally {
                                     isBusy = false
                                 }

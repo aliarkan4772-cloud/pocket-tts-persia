@@ -343,7 +343,7 @@ fun BookStudioScreen(
                     color = Color.White
                 )
                 Text(
-                    text = "${chapters.size} فصل • ${chapters.count { it.status == \"done\" }} فصل آماده صدا",
+                    text = "${chapters.size} فصل • ${chapters.count { it.status == "done" }} فصل آماده صدا",
                     fontSize = 11.sp,
                     color = Color(0xFF9CA3AF)
                 )
